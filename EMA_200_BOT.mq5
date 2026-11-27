@@ -5,27 +5,48 @@
 CTrade trade;
 
 
-input group "=== Version: 6 Nov 2026  1:36pm ==="
+input group "=== Version: 26 Nov 2026  11:43am ==="
 
 input group "=== STRATEGY INDICATOR ==="
 input ENUM_TIMEFRAMES EMAFastPeriod = PERIOD_M3;               //EMA TF
 input int emaFast=200;                                         //EMA Length
 
-input group "=== STRATEGY Range Filter ==="
+input group "=== STRATEGY FILTER (EMA Range) ==="
 input bool checkRangeZone = false;                            //Check Range Zone
 input int emaRange=9;                                         //EMA Range Zone
 
-input group "=== STRATEGY INDICATOR FILTER ==="
+input group "=== STRATEGY FILTER (EMA Cross) ==="
 input bool checkEMACross = false;                              //Check EMA Cross
 input int emaCrossSlow=9;                                      //Slow EMA
 input int emaCrossFast=21;                                     //Fast EMA
 input ENUM_TIMEFRAMES EMACrossPeriod = PERIOD_M3;              //EMA Cross TF
 
+input group "=== STRATEGY FILTER (MACD Cross) ==="
 input bool checkMACD = false;                                   //Check MACD
 input int FastEMA       = 12;                                  //MACD Fast EMA
 input int SlowEMA       = 26;                                  //MACD Slow EMA
 input int SignalPeriod  = 9;                                   //MACD Signal Period
 input ENUM_TIMEFRAMES MACDPeriod = PERIOD_M3;                  //MACD TF
+
+
+input group "=== STRATEGY FILTER (RSI) ==="
+input bool checkRSI = false;                                   //Check RSI
+input ENUM_TIMEFRAMES RSIPeriod = PERIOD_M3;                   //RSI TF
+input int RSI_Length = 14;                                     //RSI Period
+input int RSI_MA_Period = 9;                                   //RSI MA Period
+input double rsiOverBought = 70;                               //RSI OverBought
+input double rsiOverSold = 30;                                 //RSI OverSold
+input double RSI_MA_Gap = 10;                                  //RSI-MA Gap
+
+input group "=== STRATEGY FILTER (ZLSMA w/ Chandelier) ==="
+input bool checkZLSMA = false;                                   //Check ZLSMA
+input ENUM_TIMEFRAMES zlsmaPeriod = PERIOD_M3;                   //ZLSMA TF
+input int zlsma_Length = 32;                                     //ZLSMA Period
+
+input int atrPeriod = 1;                                         //ATR Period
+input int ceLookBack = 22;                                       //Lookback Bar
+input double atrMultiplier = 2.0;                                //ATR Multiplier 
+
 
 input group "=== TRADING SETTINGS ==="
 input double initLotSize = 0.01;                               // Initial Lot Size
@@ -45,6 +66,7 @@ input double trailPercentC = 75;                               //Max Trailing Pe
 
 
 input group "=== TRADING HOUR ==="
+input bool   InpIS247 = false;                                 //Is 24/7
 input int    InpStartHourShift1 = 1;                           //Shift 1 - Start Hour
 input int    InpEndHourShift1 = 5;                             //Shift 1 - End Hour
 input int    InpStartHourShift2 = 8;                           //Shift 2 - Start Hour
@@ -81,7 +103,8 @@ int emaCrossSlowHandle;
 int emaCrossFastHandle;
 int macdHandle;
 int emaRangeHandle;
-
+int rsiHandle;
+int atrHandle;
 
 bool g_isNewsDay = false;
 datetime g_lastDateTradeCheck = 0;
@@ -93,6 +116,8 @@ double lotSize = 0;
 int macdState = 0;         
 int emaState = 0;    
 int emaCrossState = 0;
+int rsiState = 0;
+int zlsmaState = 0;
 
 enum CurrentPosition
   {
@@ -110,11 +135,13 @@ int OnInit()
    emaCrossSlowHandle = iMA(_Symbol, EMACrossPeriod, emaCrossSlow, 0, MODE_EMA, PRICE_CLOSE);
    emaCrossFastHandle = iMA(_Symbol, EMACrossPeriod, emaCrossFast, 0, MODE_EMA, PRICE_CLOSE);
    macdHandle = iMACD(_Symbol, MACDPeriod, FastEMA, SlowEMA, SignalPeriod, PRICE_CLOSE);
-
-  
+   
+   rsiHandle = iRSI(_Symbol, RSIPeriod, RSI_Length, PRICE_CLOSE);
+   atrHandle = iATR(_Symbol, zlsmaPeriod, atrPeriod);
+   
    if(emaFastHandle == INVALID_HANDLE || emaCrossSlowHandle == INVALID_HANDLE 
       || emaCrossFastHandle == INVALID_HANDLE || macdHandle == INVALID_HANDLE
-      || emaRangeHandle == INVALID_HANDLE)
+      || emaRangeHandle == INVALID_HANDLE || rsiHandle == INVALID_HANDLE)
      {
       LogMessage("Failed to create EMA/MACD handles");
       return(INIT_FAILED);
@@ -143,6 +170,10 @@ void OnDeinit(const int reason)
       IndicatorRelease(emaCrossFastHandle);
    if(macdHandle != INVALID_HANDLE)
       IndicatorRelease(macdHandle);
+   if(rsiHandle != INVALID_HANDLE)
+      IndicatorRelease(rsiHandle);
+    if(atrHandle != INVALID_HANDLE)
+      IndicatorRelease(atrHandle);     
   }
 
 void UpdateEMACrossState()
@@ -248,6 +279,60 @@ void UpdateMACDState()
    }   
 }
 
+void updateZLSMAState()
+{
+   zlsmaState = 0;
+   
+   double longExit;
+   double shortExit;
+   int ceDirection = 0;
+   int previousCEDirection = 0;
+   int zlsmaDirection = 0;
+   double zlsmaValue = 0;
+   double closePrice = 0;
+
+   if (checkZLSMA)
+   {
+
+      // Get Chandelier Exit
+      if(!GetChandelierExit(
+         longExit,
+         shortExit,
+         ceDirection,
+         previousCEDirection))
+      {
+         LogMessage("Unable to calculate Chandelier Exit.");
+         return;
+      }   
+      
+      if(!GetZLSMADirection(
+         zlsmaDirection,
+         zlsmaValue,
+         closePrice))
+      {
+         LogMessage("Unable to get ZLSMA Direction.");
+         return;
+      }
+      
+      // BUY ENTRY
+      if(zlsmaDirection == 1 &&
+         ceDirection == 1 &&
+         closePrice > zlsmaValue)
+      {
+         zlsmaState = 1;
+      }
+   
+      // SELL ENTRY
+      if(zlsmaDirection == -1 &&
+         ceDirection == -1 &&
+         closePrice < zlsmaValue)
+      {
+         zlsmaState = -1;
+      }
+   }
+}
+
+
 void UpdateEMAState()
   {
 
@@ -282,6 +367,7 @@ void UpdateEMAState()
    double askPrice = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double bidPrice = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    
+   
    if (askPrice > f[0])
    {
       if (checkRangeZone)
@@ -297,6 +383,7 @@ void UpdateEMAState()
          emaState = 1;
       }
    }
+   
    if (bidPrice < f[0])
    {
       if (checkRangeZone)
@@ -314,12 +401,108 @@ void UpdateEMAState()
    }
   }
   
-  void LogMessage(string message)
-  {
-      Print("--------------------");
-      Print("BOT: ", message);
-      Print("--------------------");
-  }
+double GetRSI(int shift = 0)
+{
+   double rsiBuffer[];
+
+   ArraySetAsSeries(rsiBuffer, true);
+
+   if(CopyBuffer(rsiHandle, 0, shift, 1, rsiBuffer) <= 0)
+      return EMPTY_VALUE;
+
+   return rsiBuffer[0];
+}
+
+
+double GetRSIMA(int maPeriod = 9, int shift = 0)
+{
+   double rsiBuffer[];
+
+   ArraySetAsSeries(rsiBuffer, true);
+
+   if(CopyBuffer(rsiHandle, 0, shift, maPeriod, rsiBuffer) < maPeriod)
+      return EMPTY_VALUE;
+
+   double total = 0;
+
+   for(int i = 0; i < maPeriod; i++)
+   {
+      total += rsiBuffer[i];
+   }
+
+   return total / maPeriod;
+}
+
+double lowestRSI = 100;
+double highestRSI = 0;
+bool wait_median_buy = false;
+bool wait_median_sell = false;
+double rsiMedian = 50;
+
+void UpdateRSIState()
+{
+   bool prevRSIState = rsiState;
+   
+   double rsi = GetRSI(1); // previous candle
+   double rsiMA = GetRSIMA(RSI_MA_Period, 1);
+   
+   double rsiPrev = GetRSI(2); // 2 candles ago
+   
+   rsiState = 0;
+   
+   if(rsi == EMPTY_VALUE || rsiMA == EMPTY_VALUE)
+      return;
+    
+   double gap = MathAbs(rsi - rsiMA);
+   
+   if (highestRSI < rsi) highestRSI = rsi;
+   if (lowestRSI > rsi) lowestRSI = rsi;
+   
+   if (highestRSI > rsiOverBought) 
+      {
+         wait_median_buy = true;
+         wait_median_sell = false;
+         lowestRSI = highestRSI;
+      }
+      
+   if (lowestRSI < rsiOverSold) 
+      {
+         wait_median_buy = false;
+         wait_median_sell = true;
+         highestRSI = lowestRSI;
+      }
+      
+   if(rsi > rsiMA && rsi < rsiOverBought && rsi > rsiPrev && gap < RSI_MA_Gap)
+   {
+      if (wait_median_buy && rsi <= rsiMedian)
+      {
+         wait_median_buy = false;
+         highestRSI = rsi;
+         rsiState = 1; 
+      }
+      if (!wait_median_buy)
+         rsiState = 1;
+   }
+   else if(rsi < rsiMA && rsi > rsiOverSold && rsi < rsiPrev && gap < RSI_MA_Gap)
+   {
+      if (wait_median_sell && rsi >= rsiMedian)
+      {
+         wait_median_sell = false;
+         lowestRSI = rsi;      
+         rsiState = -1; 
+      }
+      if (!wait_median_sell)
+         rsiState = -1;
+   }
+}
+
+
+void LogMessage(string message)
+{
+   Print("--------------------");
+   Print("BOT: ", message);
+   Print("--------------------");
+}
   
   
 
@@ -466,6 +649,11 @@ bool IsInTradeSchedule()
 {
    //will ignore checking if start and end are equal
    bool isInSched = false;
+   
+   if (InpIS247)
+   {  
+      return true;
+   }
    if (g_isNewsDay)
    {
       if (InpStartHourShift1News != InpEndHourShift1News)
@@ -710,9 +898,231 @@ void ManageTrailingStop()
            }
    }
   }
+
+//+------------------------------------------------------------------+
+//| GET CHANDELIER EXIT                                               |
+//+------------------------------------------------------------------+
+
+bool GetChandelierExit(
+   double &longExit,
+   double &shortExit,
+   int &direction,
+   int &previousDirection)
+{
+   int calculationBars = 300;
+
+   int requiredBars =
+      calculationBars + ceLookBack + 5;
+
+   MqlRates rates[];
+   double atrValues[];
+
+   ArraySetAsSeries(rates, true);
+   ArraySetAsSeries(atrValues, true);
+
+   if(CopyRates(_Symbol, zlsmaPeriod,
+                0, requiredBars, rates) < requiredBars)
+      return false;
+
+   if(CopyBuffer(atrHandle, 0,
+                 0, requiredBars, atrValues) < requiredBars)
+      return false;
+
+   double previousLongStop = 0;
+   double previousShortStop = 0;
+
+   int currentDirection = 1;
+   bool initialized = false;
+
+   for(int i = requiredBars - ceLookBack - 1;
+       i >= 1;
+       i--)
+   {
+      double highestHigh = -DBL_MAX;
+      double lowestLow = DBL_MAX;
+
+      for(int j = i; j < i + ceLookBack; j++)
+      {
+         highestHigh =
+            MathMax(highestHigh, rates[j].high);
+
+         lowestLow =
+            MathMin(lowestLow, rates[j].low);
+      }
+
+      double rawLongStop =
+         highestHigh - atrValues[i] * atrMultiplier;
+
+      double rawShortStop =
+         lowestLow + atrValues[i] * atrMultiplier;
+
+      double currentLongStop;
+      double currentShortStop;
+
+      if(!initialized)
+      {
+         currentLongStop = rawLongStop;
+         currentShortStop = rawShortStop;
+         currentDirection = 1;
+         initialized = true;
+      }
+      else
+      {
+         currentLongStop =
+            (rates[i + 1].close > previousLongStop)
+            ? MathMax(rawLongStop, previousLongStop)
+            : rawLongStop;
+
+         currentShortStop =
+            (rates[i + 1].close < previousShortStop)
+            ? MathMin(rawShortStop, previousShortStop)
+            : rawShortStop;
+
+         if(rates[i].close > previousShortStop)
+            currentDirection = 1;
+         else if(rates[i].close < previousLongStop)
+            currentDirection = -1;
+      }
+
+      previousLongStop = currentLongStop;
+      previousShortStop = currentShortStop;
+
+      if(i == 2)
+         previousDirection = currentDirection;
+
+      if(i == 1)
+      {
+         longExit = currentLongStop;
+         shortExit = currentShortStop;
+         direction = currentDirection;
+      }
+   }
+
+   return initialized;
+}
+//+------------------------------------------------------------------+
+//| LINEAR REGRESSION VALUE (LSMA)                                   |
+//+------------------------------------------------------------------+
+
+double CalculateLSMA(const MqlRates &rates[],
+                     int shift,
+                     int period)
+{
+   double sumX = 0;
+   double sumY = 0;
+   double sumXY = 0;
+   double sumXX = 0;
+
+   for(int x = 0; x < period; x++)
+   {
+      double y = rates[shift + period - 1 - x].close;
+
+      sumX += x;
+      sumY += y;
+      sumXY += x * y;
+      sumXX += x * x;
+   }
+
+   double denominator =
+      period * sumXX - sumX * sumX;
+
+   if(denominator == 0)
+      return 0;
+
+   double slope =
+      (period * sumXY - sumX * sumY) / denominator;
+
+   double intercept =
+      (sumY - slope * sumX) / period;
+
+   return intercept + slope * (period - 1);
+}
+
+//+------------------------------------------------------------------+
+//| ZLSMA CALCULATION                                                |
+//+------------------------------------------------------------------+
+
+double CalculateZLSMA(const MqlRates &rates[],
+                      int shift,
+                      int period)
+{
+   double firstLSMA =
+      CalculateLSMA(rates, shift, period);
+
+   double sumX = 0;
+   double sumY = 0;
+   double sumXY = 0;
+   double sumXX = 0;
+
+   for(int x = 0; x < period; x++)
+   {
+      double value =
+         CalculateLSMA(rates, shift + x, period);
+
+      int regressionX = period - 1 - x;
+
+      sumX += regressionX;
+      sumY += value;
+      sumXY += regressionX * value;
+      sumXX += regressionX * regressionX;
+   }
+
+   double denominator =
+      period * sumXX - sumX * sumX;
+
+   if(denominator == 0)
+      return 0;
+
+   double slope =
+      (period * sumXY - sumX * sumY) / denominator;
+
+   double intercept =
+      (sumY - slope * sumX) / period;
+
+   double secondLSMA =
+      intercept + slope * (period - 1);
+
+   return (2.0 * firstLSMA) - secondLSMA;
+}
+//+------------------------------------------------------------------+
+//| GET ZLSMA DIRECTION                                              |
+//+------------------------------------------------------------------+
+
+
+bool GetZLSMADirection(int &direction,
+                       double &zlsmaValue,
+                       double &closePrice)
+{
+   int requiredBars = (zlsma_Length * 2) + 5;
+
+   MqlRates rates[];
+   ArraySetAsSeries(rates, true);
+
+   if(CopyRates(_Symbol, zlsmaPeriod,
+                0, requiredBars, rates) < requiredBars)
+      return false;
+
+   double currentZLSMA =
+      CalculateZLSMA(rates, 1, zlsma_Length);
+
+   double previousZLSMA =
+      CalculateZLSMA(rates, 2, zlsma_Length);
+
+   closePrice = rates[1].close;
+   zlsmaValue = currentZLSMA;
+
+   if(currentZLSMA > previousZLSMA)
+      direction = 1;
+   else if(currentZLSMA < previousZLSMA)
+      direction = -1;
+   else
+      direction = 0;
+
+   return true;
+}
   
   
-  void OnTick()
+ void OnTick()
   {
    
    CheckNewsDay();
@@ -737,8 +1147,9 @@ void ManageTrailingStop()
          }
          UpdateEMACrossState();
          UpdateMACDState();
+         updateZLSMAState();
          UpdateEMAState();
-         
+         UpdateRSIState();
          CheckForSignal();
      }
   }
@@ -763,6 +1174,16 @@ void CheckForSignal()
    {
       if (macdState != 1 && isBuy) isBuy = false;
       if (macdState != -1 && isSell) isSell = false;
+   }
+   if (checkRSI)
+   {
+      if (rsiState != 1 && isBuy) isBuy = false;
+      if (rsiState != -1 && isSell) isSell = false;
+   }
+   if (checkZLSMA)
+   {
+      if (zlsmaState != 1 && isBuy) isBuy = false;
+      if (zlsmaState != -1 && isSell) isSell = false;
    }
    
    if (hasPosition && activePosition == C_None)
